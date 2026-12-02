@@ -506,7 +506,7 @@ serve(async (req) => {
       const messages: Record<typeof cleanupDecision.reason, string> = {
         fetch_incomplete: 'Cleanup skipped because fetch did not complete successfully. No entries deleted.',
         upsert_error: 'Cleanup skipped because upsert had errors.',
-        no_fetched_users: 'Cleanup skipped because no user was fetched successfully. No entries deleted.',
+        no_current_members_fetched: 'Cleanup skipped because no current member was fetched successfully. No entries deleted.',
       };
       cleanupResult = {
         action: 'cleanup_skipped',
@@ -521,8 +521,9 @@ serve(async (req) => {
       const rangeEndDate = rangeEndISO.split('T')[0];
 
       try {
-        // User-scoped variant (migration 141): only rows of users fetched
-        // successfully in this run are eligible for deletion.
+        // User-scoped variant (migration 141): only rows of CURRENT members
+        // fetched successfully in this run are eligible for deletion. Former
+        // members are upsert-only.
         const { data: rpcResult, error: rpcError } = await supabase
           .rpc('cleanup_stale_timesheet_entries', {
             p_workspace_id: clickupTeamId,
@@ -1169,6 +1170,7 @@ serve(async (req) => {
         current_members: currentMemberIds.length,
         former_members_added: formerMemberIds.length,
         users_fetched: fetchedUserIds.length,
+        cleanup_users: fetchResult.cleanupUserIds.length,
         total_entries: allTimeEntries.length,
         spaces_resolved: Object.keys(spaceLookup).length,
         folders_resolved: Object.keys(folderLookup).length,

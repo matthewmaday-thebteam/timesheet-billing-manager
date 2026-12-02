@@ -20,7 +20,7 @@ const TEAM = '90151498763';
 // The five ClickUp users removed from the workspace on 2026-12-01/02.
 const REMOVED = ['100639082', '100639076', '230631040', '100639078', '100639081'];
 
-type UserBehaviour = 'ok' | 'http_500' | 'throw' | 'no_data_array';
+type UserBehaviour = 'ok' | 'empty' | 'http_500' | 'throw' | 'no_data_array';
 
 interface FakeClickUp {
   team?: 'ok' | 'http_500' | 'throw';
@@ -55,6 +55,7 @@ function fakeClickUp(spec: FakeClickUp) {
         case 'http_500': return Promise.resolve(new Response('err', { status: 500 }));
         case 'throw': return Promise.reject(new Error(`socket hang up for ${assignee}`));
         case 'no_data_array': return Promise.resolve(json({ err: 'weird' }));
+        case 'empty': return Promise.resolve(json({ data: [] }));
         default: return Promise.resolve(json({ data: [{ id: `e-${assignee}`, user: { id: Number(assignee) } }] }));
       }
     }
@@ -67,7 +68,7 @@ function deps(fakeFetch: typeof fetch, loadKnownUserIds: () => Promise<string[]>
   return { fetch: fakeFetch, apiBase: API, apiToken: 'tok', teamId: TEAM, rangeStartMs: 1, rangeEndMs: 2, loadKnownUserIds };
 }
 
-Deno.test('removed members with recent rollups are still fetched and are in the cleanup set', async () => {
+Deno.test('removed members with recent rollups are still fetched (upsert) but are NOT in the cleanup set', async () => {
   const current = ['11', '12', '13'];
   const api = fakeClickUp({ members: current });
   const r = await fetchClickUpTimeEntries(deps(api.fakeFetch, () => Promise.resolve([...REMOVED, '12', '11'])));
@@ -79,7 +80,8 @@ Deno.test('removed members with recent rollups are still fetched and are in the 
   assertEquals(r.fetchedUserIds, [...current, ...REMOVED]);
   assertEquals(r.entries.length, current.length + REMOVED.length);
   assert(r.entries.some((e) => e.id === 'e-100639082'), 'removed user entries are returned');
-  assertEquals(planCleanup(r, null), { run: true, userIds: [...current, ...REMOVED] });
+  assertEquals(r.cleanupUserIds, current, 'cleanup set = current members fetched OK');
+  assertEquals(planCleanup(r, null), { run: true, userIds: current });
 });
 
 Deno.test('failed member fetches are excluded from the cleanup set; the rest still sync', async () => {
@@ -100,10 +102,10 @@ Deno.test('failed member fetches are excluded from the cleanup set; the rest sti
     ],
   );
   const plan = planCleanup(r, null);
-  assertEquals(plan.run, true);
+  assertEquals(plan, { run: true, userIds: ['11', '14'] }, 'failed users and the former member are excluded');
   if (plan.run) {
-    for (const failed of ['12', '13', REMOVED[0]]) {
-      assert(!plan.userIds.includes(failed), `user ${failed} must keep their rows`);
+    for (const keeps of ['12', '13', REMOVED[0], REMOVED[1]]) {
+      assert(!plan.userIds.includes(keeps), `user ${keeps} must keep their rows`);
     }
   }
 });
@@ -150,14 +152,35 @@ Deno.test('former-member lookup failure is non-fatal: current members sync, form
   assertEquals(planCleanup(r, null), { run: true, userIds: ['11', '12'] });
 });
 
+Deno.test('former member whose fetch returns 200 with an empty data array keeps all rows', async () => {
+  const api = fakeClickUp({ members: ['11', '12'], users: { [REMOVED[2]]: 'empty' } });
+  const r = await fetchClickUpTimeEntries(deps(api.fakeFetch, () => Promise.resolve([REMOVED[2]])));
+  assertEquals(r.fetchComplete, true);
+  assertEquals(r.formerMemberIds, [REMOVED[2]]);
+  assert(r.fetchedUserIds.includes(REMOVED[2]), 'the request itself succeeded');
+  assertEquals(r.cleanupUserIds, ['11', '12']);
+  const plan = planCleanup(r, null);
+  assertEquals(plan, { run: true, userIds: ['11', '12'] });
+  if (plan.run) assert(!plan.userIds.includes(REMOVED[2]), 'former member id is absent from the cleanup list');
+});
+
+Deno.test('only former members fetched OK (every current member failed) => no cleanup at all', async () => {
+  const api = fakeClickUp({ members: ['11', '12'], users: { '11': 'http_500', '12': 'throw' } });
+  const r = await fetchClickUpTimeEntries(deps(api.fakeFetch, () => Promise.resolve([REMOVED[0]])));
+  assertEquals(r.fetchComplete, true, 'former member data is still upserted');
+  assertEquals(r.fetchedUserIds, [REMOVED[0]]);
+  assertEquals(r.cleanupUserIds, []);
+  assertEquals(planCleanup(r, null), { run: false, reason: 'no_current_members_fetched' });
+});
+
 Deno.test('upsert error => no cleanup (existing behaviour)', () => {
-  assertEquals(planCleanup({ fetchComplete: true, fetchedUserIds: ['11'] }, 'batch failed'), {
+  assertEquals(planCleanup({ fetchComplete: true, cleanupUserIds: ['11'] }, 'batch failed'), {
     run: false,
     reason: 'upsert_error',
   });
-  assertEquals(planCleanup({ fetchComplete: true, fetchedUserIds: [] }, null), {
+  assertEquals(planCleanup({ fetchComplete: true, cleanupUserIds: [] }, null), {
     run: false,
-    reason: 'no_fetched_users',
+    reason: 'no_current_members_fetched',
   });
 });
 

@@ -8,9 +8,11 @@
 //   1. Fetch current members PLUS former members: anyone with rollup rows for
 //      this workspace in a lookback window. ClickUp still returns a removed
 //      user's entries when asked with assignee=<id>.
-//   2. Cleanup is limited to users whose time_entries request succeeded in THIS
-//      run (HTTP 200 and a parsed `data` array). A user who was not asked for,
-//      or whose request failed, keeps every row.
+//   2. Cleanup is limited to CURRENT team members whose time_entries request
+//      succeeded in THIS run (HTTP 200 and a parsed `data` array). Former
+//      members are upsert-only: their rows are restored/updated, never deleted
+//      (a removed user's response cannot be trusted to be complete). A user who
+//      was not asked for, or whose request failed, keeps every row.
 //
 // Pure module (no Deno/Supabase imports) so it can be unit-tested with a fake
 // fetch. See userFetch.test.ts.
@@ -52,13 +54,15 @@ export interface TimeEntryFetchResult {
   currentMemberIds: string[];
   /** Users with recent rollup rows who are no longer team members. */
   formerMemberIds: string[];
-  /** Users whose time_entries request returned 200 with a parsed `data` array in this run. */
+  /** Users (current and former) whose time_entries request returned 200 with a parsed `data` array in this run. */
   fetchedUserIds: string[];
+  /** Current members fetched successfully in this run: the ONLY users cleanup may delete rows for. */
+  cleanupUserIds: string[];
 }
 
 export type CleanupDecision =
   | { run: true; userIds: string[] }
-  | { run: false; reason: 'fetch_incomplete' | 'upsert_error' | 'no_fetched_users' };
+  | { run: false; reason: 'fetch_incomplete' | 'upsert_error' | 'no_current_members_fetched' };
 
 const errorMessage = (err: unknown, fallback: string): string =>
   err instanceof Error ? err.message : fallback;
@@ -176,6 +180,7 @@ export async function fetchClickUpTimeEntries(deps: TimeEntryFetchDeps): Promise
     currentMemberIds: [],
     formerMemberIds: [],
     fetchedUserIds: [],
+    cleanupUserIds: [],
   };
 
   // 2a: current team members. Any failure here aborts the run (no cleanup).
@@ -197,8 +202,8 @@ export async function fetchClickUpTimeEntries(deps: TimeEntryFetchDeps): Promise
     return result;
   }
 
-  // 2a': former members. Non-fatal: if the lookup fails they are not fetched,
-  // and because cleanup is scoped to fetched users their rows are untouched.
+  // 2a': former members. Upsert-only, never in the cleanup set. Non-fatal: if
+  // the lookup fails they are simply not fetched this run.
   try {
     result.formerMemberIds = selectFormerMembers(result.currentMemberIds, await deps.loadKnownUserIds());
   } catch (err) {
@@ -211,12 +216,14 @@ export async function fetchClickUpTimeEntries(deps: TimeEntryFetchDeps): Promise
   log(`Added ${result.formerMemberIds.length} former members`);
 
   // 2b: entries per user (unchanged request shape: one assignee per request).
+  const current = new Set(result.currentMemberIds);
   const userIds = [...result.currentMemberIds, ...result.formerMemberIds];
   for (const userId of userIds) {
     const outcome = await fetchUserEntries(deps, userId);
     if (outcome.ok) {
       result.entries.push(...outcome.entries);
       result.fetchedUserIds.push(userId);
+      if (current.has(userId)) result.cleanupUserIds.push(userId);
       log(`User ${userId}: fetched ${outcome.entries.length} entries`);
     } else {
       result.errors.push(outcome.error);
@@ -229,13 +236,13 @@ export async function fetchClickUpTimeEntries(deps: TimeEntryFetchDeps): Promise
   return result;
 }
 
-/** Whether Step 5 cleanup may run, and for which users. */
+/** Whether Step 5 cleanup may run, and for which users (current members fetched OK only). */
 export function planCleanup(
-  fetch: Pick<TimeEntryFetchResult, 'fetchComplete' | 'fetchedUserIds'>,
+  fetch: Pick<TimeEntryFetchResult, 'fetchComplete' | 'cleanupUserIds'>,
   upsertError: string | null,
 ): CleanupDecision {
   if (!fetch.fetchComplete) return { run: false, reason: 'fetch_incomplete' };
   if (upsertError) return { run: false, reason: 'upsert_error' };
-  if (fetch.fetchedUserIds.length === 0) return { run: false, reason: 'no_fetched_users' };
-  return { run: true, userIds: [...fetch.fetchedUserIds] };
+  if (fetch.cleanupUserIds.length === 0) return { run: false, reason: 'no_current_members_fetched' };
+  return { run: true, userIds: [...fetch.cleanupUserIds] };
 }

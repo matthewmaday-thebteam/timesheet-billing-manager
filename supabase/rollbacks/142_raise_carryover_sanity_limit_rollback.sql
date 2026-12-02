@@ -11,7 +11,7 @@
 
 BEGIN;
 
-SET LOCAL lock_timeout = '5s';
+SET LOCAL lock_timeout = '2s';
 
 DO $$
 DECLARE

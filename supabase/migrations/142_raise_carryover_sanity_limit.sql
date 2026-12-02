@@ -25,7 +25,7 @@
 
 BEGIN;
 
-SET LOCAL lock_timeout = '5s';
+SET LOCAL lock_timeout = '2s';
 
 ALTER TABLE public.project_carryover_hours DROP CONSTRAINT IF EXISTS chk_carryover_reasonable;
 ALTER TABLE public.project_carryover_hours
