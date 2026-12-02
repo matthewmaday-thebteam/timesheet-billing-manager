@@ -1,6 +1,15 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { makeRaiseBillingAlert, raiseDrainFailureAlert } from '../_shared/billingAlerts.ts';
+import {
+  collectDistinctUserIds,
+  fetchClickUpTimeEntries,
+  formerMemberLookbackWindow,
+  planCleanup,
+} from './userFetch.ts';
+
+/** Rows per page when scanning rollups for former members' user_ids. */
+const USER_SCAN_PAGE_SIZE = 1000;
 
 // =============================================================================
 // Edge Function: sync-clickup-timesheets
@@ -163,109 +172,51 @@ serve(async (req) => {
     // =========================================================================
     // STEP 2: Fetch time entries from ClickUp API (n8n Nodes 1+2)
     // =========================================================================
-    // 1. GET /api/v2/team -> extract member IDs for our team
-    // 2. For each member: GET /api/v2/team/{id}/time_entries -> collect entries
+    // 1. GET /api/v2/team -> current member IDs for our team
+    // 2. + former members: user_ids with rollup rows for this workspace from
+    //    (range start - 120 days) through range end. Removed users drop out of
+    //    /team but ClickUp still returns their entries by assignee.
+    // 3. For each user: GET /api/v2/team/{id}/time_entries -> collect entries,
+    //    recording which users were fetched successfully (cleanup scope).
+    // See userFetch.ts.
     // =========================================================================
     const CLICKUP_API_BASE = 'https://api.clickup.com/api/v2';
-
-    let allTimeEntries: Array<Record<string, unknown>> = [];
-    let fetchComplete = true;
-    const fetchErrors: Array<{ type: string; step: string; message: string }> = [];
-    let memberIds: number[] = [];
+    const lookback = formerMemberLookbackWindow(rangeStartISO.split('T')[0], rangeEndISO.split('T')[0]);
 
     console.log(`[sync-clickup] Starting fetch from ClickUp API...`);
 
-    // Step 2a: Get team members
-    try {
-      const teamResponse = await fetch(`${CLICKUP_API_BASE}/team`, {
-        method: 'GET',
-        headers: { 'Authorization': clickupApiToken },
-      });
+    const fetchResult = await fetchClickUpTimeEntries({
+      fetch: (input, init) => fetch(input, init),
+      apiBase: CLICKUP_API_BASE,
+      apiToken: clickupApiToken,
+      teamId: clickupTeamId,
+      rangeStartMs,
+      rangeEndMs,
+      loadKnownUserIds: () => collectDistinctUserIds(async (offset) => {
+        const { data, error } = await supabase
+          .from('timesheet_daily_rollups')
+          .select('id, user_id')
+          .eq('clockify_workspace_id', clickupTeamId)
+          .gte('work_date', lookback.from)
+          .lte('work_date', lookback.to)
+          .not('user_id', 'is', null)
+          .order('id')
+          .range(offset, offset + USER_SCAN_PAGE_SIZE - 1);
+        if (error) throw new Error(`Former member lookup failed: ${error.message}`);
+        return data ?? [];
+      }),
+      log: (message) => console.log(`[sync-clickup] ${message}`),
+    });
 
-      if (!teamResponse.ok) {
-        throw new Error(`ClickUp /team API returned ${teamResponse.status}: ${teamResponse.statusText}`);
-      }
-
-      const teamData = await teamResponse.json();
-      const teams = teamData.teams || [];
-
-      for (const team of teams) {
-        if (team.id === clickupTeamId) {
-          const members = team.members || [];
-          memberIds = members.map((m: Record<string, unknown>) => {
-            const user = m.user as Record<string, unknown>;
-            return user?.id as number;
-          }).filter((id: number | undefined) => id != null);
-        }
-      }
-
-      console.log(`[sync-clickup] Found ${memberIds.length} team members`);
-
-      if (memberIds.length === 0) {
-        fetchComplete = false;
-        fetchErrors.push({
-          type: 'no_members',
-          step: 'team_fetch',
-          message: `No team members found for team ${clickupTeamId}. Check CLICKUP_TEAM_ID.`,
-        });
-      }
-    } catch (teamErr) {
-      fetchComplete = false;
-      fetchErrors.push({
-        type: 'api_error',
-        step: 'team_fetch',
-        message: teamErr instanceof Error ? teamErr.message : 'Unknown error fetching team',
-      });
-    }
-
-    // Step 2b: Fetch time entries for each team member
-    if (fetchComplete && memberIds.length > 0) {
-      for (const userId of memberIds) {
-        try {
-          const url = `${CLICKUP_API_BASE}/team/${clickupTeamId}/time_entries` +
-            `?start_date=${rangeStartMs}&end_date=${rangeEndMs}&assignee=${userId}`;
-
-          const response = await fetch(url, {
-            method: 'GET',
-            headers: { 'Authorization': clickupApiToken },
-          });
-
-          if (!response.ok) {
-            // Individual member failure -- log but continue
-            fetchErrors.push({
-              type: 'member_fetch_error',
-              step: `time_entries_user_${userId}`,
-              message: `ClickUp time entries API returned ${response.status} for user ${userId}`,
-            });
-            continue;
-          }
-
-          const data = await response.json();
-          const entries = data.data || [];
-          allTimeEntries = allTimeEntries.concat(entries);
-
-          console.log(`[sync-clickup] User ${userId}: fetched ${entries.length} entries`);
-        } catch (entryErr) {
-          fetchErrors.push({
-            type: 'member_fetch_error',
-            step: `time_entries_user_${userId}`,
-            message: entryErr instanceof Error ? entryErr.message : `Unknown error for user ${userId}`,
-          });
-        }
-      }
-
-      // If ALL member fetches failed, mark as incomplete
-      if (allTimeEntries.length === 0 && fetchErrors.length > 0 && memberIds.length > 0) {
-        const memberFetchErrors = fetchErrors.filter(e => e.type === 'member_fetch_error');
-        if (memberFetchErrors.length === memberIds.length) {
-          fetchComplete = false;
-        }
-      }
-    }
+    const { fetchComplete, currentMemberIds, formerMemberIds, fetchedUserIds } = fetchResult;
+    const allTimeEntries = fetchResult.entries;
+    const fetchErrors = fetchResult.errors;
+    const fetchUserCount = currentMemberIds.length + formerMemberIds.length;
 
     console.log(
       `[sync-clickup] Fetch complete: ${fetchComplete}, ` +
-      `members: ${memberIds.length}, entries: ${allTimeEntries.length}, errors: ${fetchErrors.length}`,
+      `members: ${currentMemberIds.length} current + ${formerMemberIds.length} former, ` +
+      `fetched users: ${fetchedUserIds.length}, entries: ${allTimeEntries.length}, errors: ${fetchErrors.length}`,
     );
 
     // =========================================================================
@@ -549,35 +500,37 @@ serve(async (req) => {
     // =========================================================================
     let cleanupResult: Record<string, unknown> = { action: 'cleanup_not_attempted' };
     let deletedCount = 0;
+    const cleanupDecision = planCleanup(fetchResult, upsertError);
 
-    if (!fetchComplete) {
+    if (!cleanupDecision.run) {
+      const messages: Record<typeof cleanupDecision.reason, string> = {
+        fetch_incomplete: 'Cleanup skipped because fetch did not complete successfully. No entries deleted.',
+        upsert_error: 'Cleanup skipped because upsert had errors.',
+        no_current_members_fetched: 'Cleanup skipped because no current member was fetched successfully. No entries deleted.',
+      };
       cleanupResult = {
         action: 'cleanup_skipped',
-        reason: 'fetch_incomplete',
+        reason: cleanupDecision.reason,
         sync_run_id: syncRunId,
-        message: 'Cleanup skipped because fetch did not complete successfully. No entries deleted.',
+        message: messages[cleanupDecision.reason],
       };
-      console.log(`[sync-clickup] Cleanup skipped: fetch incomplete`);
-    } else if (upsertError) {
-      cleanupResult = {
-        action: 'cleanup_skipped',
-        reason: 'upsert_error',
-        sync_run_id: syncRunId,
-        message: 'Cleanup skipped because upsert had errors.',
-      };
-      console.log(`[sync-clickup] Cleanup skipped: upsert error`);
+      console.log(`[sync-clickup] Cleanup skipped: ${cleanupDecision.reason}`);
     } else {
       // Extract date parts for the RPC (expects DATE, not TIMESTAMPTZ)
       const rangeStartDate = rangeStartISO.split('T')[0];
       const rangeEndDate = rangeEndISO.split('T')[0];
 
       try {
+        // User-scoped variant (migration 141): only rows of CURRENT members
+        // fetched successfully in this run are eligible for deletion. Former
+        // members are upsert-only.
         const { data: rpcResult, error: rpcError } = await supabase
           .rpc('cleanup_stale_timesheet_entries', {
             p_workspace_id: clickupTeamId,
             p_range_start: rangeStartDate,
             p_range_end: rangeEndDate,
             p_sync_run_id: syncRunId,
+            p_user_ids: cleanupDecision.userIds,
           });
 
         if (rpcError) {
@@ -595,6 +548,7 @@ serve(async (req) => {
           deleted_count: deletedCount,
           range_start: rangeStartDate,
           range_end: rangeEndDate,
+          scoped_user_count: cleanupDecision.userIds.length,
           message: `Cleanup complete. Deleted ${deletedCount} stale entries.`,
         };
         console.log(`[sync-clickup] Cleanup complete: deleted ${deletedCount} stale entries`);
@@ -893,7 +847,7 @@ serve(async (req) => {
               entity_name: 'ClickUp Team',
               metadata: {
                 sync_run_id: syncRunId,
-                members_checked: memberIds.length,
+                members_checked: fetchUserCount,
                 entries_fetched: allTimeEntries.length,
                 errors: fetchErrors,
               },
@@ -944,7 +898,7 @@ serve(async (req) => {
                 sync_run_id: syncRunId,
                 range_start: rangeStartISO,
                 range_end: rangeEndISO,
-                members_checked: memberIds.length,
+                members_checked: fetchUserCount,
               },
             });
           alertsCreated++;
@@ -1212,7 +1166,11 @@ serve(async (req) => {
       range_end: rangeEndISO,
       fetch: {
         complete: fetchComplete,
-        team_members: memberIds.length,
+        team_members: currentMemberIds.length,
+        current_members: currentMemberIds.length,
+        former_members_added: formerMemberIds.length,
+        users_fetched: fetchedUserIds.length,
+        cleanup_users: fetchResult.cleanupUserIds.length,
         total_entries: allTimeEntries.length,
         spaces_resolved: Object.keys(spaceLookup).length,
         folders_resolved: Object.keys(folderLookup).length,
